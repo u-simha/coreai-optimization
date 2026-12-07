@@ -17,7 +17,7 @@ import itertools
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from enum import Enum, auto
 from os import PathLike
@@ -178,6 +178,8 @@ class _AnnotationHandler(TorchPT2EQuantizer):
         canonical_to_aliases: dict[str, list[str]],
         extra_patterns: list[type] | None = None,
         kv_cache_quant_configs: dict[str, KVCacheQuantConfig] | None = None,
+        op_identity: Callable[[torch.fx.Node], tuple[str, str | None] | None] | None = None,
+        module_level_specs: bool = True,
     ):
         """
         Initialize the annotation handler.
@@ -202,6 +204,11 @@ class _AnnotationHandler(TorchPT2EQuantizer):
                 applies each cache spec to every matched cache-update op, even if a
                 module-scope config would otherwise have claimed the op. Makes each
                 cache spec a global-only knob that wins over module-scope shadowing.
+            op_identity: Optional callable returning a node's op name and op type, or None to
+                keep the node's graph name and type. ``op_name_config`` and ``op_type_config``
+                keys are matched against these, e.g. to apply a config written with eager-mode
+                op names.
+            module_level_specs: Whether to annotate module-level input, output and state specs.
         """
         if module_configs is None:
             raise ValueError("Module configurations cannot be None")
@@ -209,6 +216,8 @@ class _AnnotationHandler(TorchPT2EQuantizer):
         self._module_name_to_state_names_map = module_name_to_state_names_map
         self._extra_patterns: list[type] = list(extra_patterns or [])
         self._kv_cache_quant_configs = kv_cache_quant_configs or {}
+        self._op_identity = op_identity
+        self._module_level_specs = module_level_specs
 
         # Build reverse map: alias → canonical for O(1) lookup during node matching.
         self._alias_to_canonical: dict[str, str] = {
@@ -281,9 +290,10 @@ class _AnnotationHandler(TorchPT2EQuantizer):
                 context,
             )
 
-        _annotate_module_level_specs(
-            self._module_configs, self._module_name_to_state_names_map, model
-        )
+        if self._module_level_specs:
+            _annotate_module_level_specs(
+                self._module_configs, self._module_name_to_state_names_map, model
+            )
 
         # Post-annotation graph pass to go through the model and adjust any qspecs which
         # are following always affine or fixed range nodes.
@@ -481,19 +491,21 @@ class _AnnotationHandler(TorchPT2EQuantizer):
         node_config_dict[op_config_level][node] = _NodePriorityConfig(config_to_use, config_idx)
         return True
 
-    @staticmethod
     def _get_config_for_node(
-        node: torch.fx.Node, module_level_config: ModuleQuantizerConfig
+        self, node: torch.fx.Node, module_level_config: ModuleQuantizerConfig
     ) -> tuple[OpQuantizerConfig, _OpConfigLevel]:
         """
         Given a node and a module_level_config, return the config to apply for the node
         specifically.
         """
+        identity = None if self._op_identity is None else self._op_identity(node)
+        node_name = node.name if identity is None else identity[0]
+
         # Use reversed to identify the last matching config
         # Check for op_name match
         for op_name, op_name_config in reversed(module_level_config.op_name_config.items()):
             try:
-                if re.fullmatch(op_name, node.name):
+                if re.fullmatch(op_name, node_name):
                     return op_name_config, _OpConfigLevel.OP_NAME
             except re.error as e:
                 error_msg = f"Invalid regex pattern '{op_name}' in op_name_config: {op_name_config}"
@@ -501,7 +513,7 @@ class _AnnotationHandler(TorchPT2EQuantizer):
 
         # Check for op_type match
         for op_type, op_type_config in reversed(module_level_config.op_type_config.items()):
-            node_type = _get_node_type(node)
+            node_type = _get_node_type(node) if identity is None else identity[1]
             if node_type is not None and op_type == node_type:
                 return op_type_config, _OpConfigLevel.OP_TYPE
 
@@ -811,21 +823,6 @@ class GraphQuantizer(_BaseQuantizer):
 
         return module_name_to_state_names
 
-    def _kv_cache_extra_patterns(self) -> list[type]:
-        """Build per-run annotation patterns for the configured cache ops.
-
-        Returns the list of patterns to pass as ``extra_patterns`` to
-        ``_AnnotationHandler``. Empty when ``kv_cache_quant_configs`` is unset.
-
-        The final cache-op annotation is written by
-        ``_AnnotationHandler._override_cache_op_annotations``; these patterns
-        only ensure the cache op is visited during standard annotation. Scoped
-        to the handler instance rather than the process-global
-        ``_AnnotationPatternRegistry``.
-        """
-        configs = self._config.kv_cache_quant_configs or {}
-        return [_make_kv_cache_update_pattern(op) for op in configs]
-
     def _validate_kv_cache_quant_ops(
         self,
         exported_model: torch.fx.GraphModule,
@@ -940,23 +937,6 @@ class GraphQuantizer(_BaseQuantizer):
         # original model's mode, so we must record it here to restore later.
         original_train_mode = self._model.training
 
-        # Create annotation handler
-        module_config_dict = self._config.build_module_config_dict(self._model)
-        module_name_to_state_names_map = self._get_module_name_to_state_names_map(self._model)
-        canonical_to_aliases, _ = _build_module_alias_map(self._model)
-
-        # Per-instance annotation patterns for the cache ops (see
-        # _kv_cache_extra_patterns for details).
-        extra_patterns = self._kv_cache_extra_patterns()
-
-        quantizer = _AnnotationHandler(
-            module_config_dict,
-            module_name_to_state_names_map,
-            canonical_to_aliases,
-            extra_patterns=extra_patterns,
-            kv_cache_quant_configs=self._config.kv_cache_quant_configs,
-        )
-
         # Collect user specified attributes that should be preserved
         preserved_attrs = {}
         if self._config.preserved_attributes is not None:
@@ -979,18 +959,7 @@ class GraphQuantizer(_BaseQuantizer):
         self._validate_kv_cache_quant_ops(exported_model)
 
         # Prepare the model for quantization-aware training.
-        # torchao < 0.16.0 asserts annotated nodes have empty kwargs,
-        # so we strip metadata kwargs from non-aten nodes before and restore after.
-
-        torchao_requires_empty_kwargs = not _version_ge(torchao, "0.16.0")
-        if torchao_requires_empty_kwargs:
-            saved_kwargs = _strip_non_aten_metadata_kwargs(exported_model.graph)
-        try:
-            prepared_model = prepare_qat_pt2e(exported_model, quantizer)
-        except Exception as e:
-            raise type(e)(f"prepare_qat_pt2e call failed, with error: {e}") from e
-        if torchao_requires_empty_kwargs:
-            _restore_kwargs(prepared_model.graph, saved_kwargs)
+        prepared_model = insert_fake_quantizers(exported_model, self._model, self._config)
 
         # Apply post-processing fixes to the prepared model
         self._postprocess_prepared_model(prepared_model)
@@ -1352,3 +1321,57 @@ class GraphQuantizer(_BaseQuantizer):
         """
         # Apply conv+bn folding
         return _fold_conv_bn_weights(model)
+
+
+def insert_fake_quantizers(
+    exported_model: torch.fx.GraphModule,
+    model: torch.nn.Module,
+    config: QuantizerConfig,
+    op_identity: Callable[[torch.fx.Node], tuple[str, str | None] | None] | None = None,
+    module_level_specs: bool = True,
+) -> torch.fx.GraphModule:
+    """Annotate an exported model with the graph-mode patterns and insert fake quantizers.
+
+    The returned model is not calibrated.
+
+    Args:
+        exported_model (torch.fx.GraphModule): ``model`` exported with ``export_model``.
+        model (torch.nn.Module): The model that was exported, used to resolve module configs,
+            state names and module aliases.
+        config (QuantizerConfig): The quantization config to annotate with.
+        op_identity (Callable[[torch.fx.Node], tuple[str, str | None] | None] | None): Optional
+            callable returning the op name and op type that ``op_name_config`` and
+            ``op_type_config`` keys are matched against for a node, or None to keep the node's
+            graph name and type.
+        module_level_specs (bool): Whether to annotate module-level input, output and state
+            specs.
+
+    Returns:
+        torch.fx.GraphModule: The model with fake quantizers inserted.
+    """
+    # Cache-op patterns are scoped to this handler rather than the process-global
+    # _AnnotationPatternRegistry. They only make sure each cache op is visited during standard
+    # annotation; _AnnotationHandler._override_cache_op_annotations writes its final annotation.
+    kv_cache_quant_configs = config.kv_cache_quant_configs or {}
+    handler = _AnnotationHandler(
+        config.build_module_config_dict(model),
+        GraphQuantizer._get_module_name_to_state_names_map(model),
+        _build_module_alias_map(model)[0],
+        extra_patterns=[_make_kv_cache_update_pattern(op) for op in kv_cache_quant_configs],
+        kv_cache_quant_configs=config.kv_cache_quant_configs,
+        op_identity=op_identity,
+        module_level_specs=module_level_specs,
+    )
+
+    # torchao < 0.16.0 asserts annotated nodes have empty kwargs, so strip metadata kwargs from
+    # non-aten nodes before preparing and restore them after.
+    torchao_requires_empty_kwargs = not _version_ge(torchao, "0.16.0")
+    if torchao_requires_empty_kwargs:
+        saved_kwargs = _strip_non_aten_metadata_kwargs(exported_model.graph)
+    try:
+        prepared_model = prepare_qat_pt2e(exported_model, handler)
+    except Exception as e:
+        raise type(e)(f"prepare_qat_pt2e call failed, with error: {e}") from e
+    if torchao_requires_empty_kwargs:
+        _restore_kwargs(prepared_model.graph, saved_kwargs)
+    return prepared_model
