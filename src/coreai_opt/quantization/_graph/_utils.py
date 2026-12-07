@@ -180,7 +180,9 @@ def force_per_tensor_for_channel_altering_ops(model: GraphModule) -> None:
     These ops change tensor dimensions, making per-channel/per-block axis
     semantics invalid when the input and output quantizers are the same shared
     object. When the quantizers are separate objects, their granularity is left
-    unchanged since each side has independent axis semantics.
+    unchanged since each side has independent axis semantics. A quantizer shared
+    across any other op that changes the size of its axis (e.g. pooling along a
+    spatial axis) is forced to per-tensor as well.
 
     This pass runs after prepare_qat_pt2e when fake quantize modules are fully
     instantiated.
@@ -191,7 +193,7 @@ def force_per_tensor_for_channel_altering_ops(model: GraphModule) -> None:
     modules = dict(model.named_modules(remove_duplicate=False))
 
     for node in model.graph.nodes:
-        if node.op != "call_function" or node.target not in _CHANNEL_ALTERING_ATEN_OPS:
+        if node.op != "call_function":
             continue
 
         # Collect input and output fake quantize modules
@@ -214,8 +216,30 @@ def force_per_tensor_for_channel_altering_ops(model: GraphModule) -> None:
         # channel-altering op, which breaks axis semantics.
         input_fq_ids = {id(fq) for fq in input_fqs}
         for output_fq in output_fqs:
-            if id(output_fq) in input_fq_ids:
+            if id(output_fq) in input_fq_ids and (
+                node.target in _CHANNEL_ALTERING_ATEN_OPS or _alters_axis_size(node, output_fq)
+            ):
                 _force_fake_quant_to_per_tensor(output_fq, node)
+
+
+def _alters_axis_size(node: Node, fake_quant: FakeQuantizeImplBase) -> bool:
+    """Whether ``node`` changes the size of ``fake_quant``'s axis between its inputs and output."""
+    axis = getattr(fake_quant.granularity, "axis", None)
+    output = node.meta.get("val")
+    if axis is None or not isinstance(output, torch.Tensor):
+        return False
+    for input_node in node.all_input_nodes:
+        # Inputs reach the op through their fake quantize node.
+        source = input_node.args[0] if input_node.op == "call_module" else input_node
+        value = source.meta.get("val") if isinstance(source, Node) else None
+        if (
+            isinstance(value, torch.Tensor)
+            and value.dim() == output.dim()
+            and -output.dim() <= axis < output.dim()
+            and value.shape[axis] != output.shape[axis]
+        ):
+            return True
+    return False
 
 
 def _force_fake_quant_to_per_tensor(fake_quant: FakeQuantizeImplBase, op_node: Node) -> None:

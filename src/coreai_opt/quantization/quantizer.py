@@ -316,6 +316,7 @@ class Quantizer(_BaseQuantizer):
         example_inputs: tuple[Any, ...],
         dynamic_shapes: dict[str, Any] | tuple[Any] | list[Any] | None = None,
         export_with_no_grad: bool = True,
+        _pattern_aware: bool = False,
     ) -> nn.Module | fx.GraphModule:
         """
         Prepare the model for quantization by inserting fake quantization modules.
@@ -374,7 +375,7 @@ class Quantizer(_BaseQuantizer):
                     UserWarning,
                     stacklevel=2,
                 )
-            prepared_model = self._quantizer.prepare(example_inputs)
+            prepared_model = self._quantizer.prepare(example_inputs, _pattern_aware=_pattern_aware)
         else:
             prepared_model = self._quantizer.prepare(
                 example_inputs,

@@ -50,6 +50,7 @@ from coreai_opt.quantization.spec.fake_quantize import (
     FakeQuantizeImplBase,
 )
 
+from ._placement import DECOMPOSED_FUNCS, GraphPlannedPlacement
 from ._prepare_for_export import (
     prepare_for_mlir_export as _prepare_for_mlir_export,
 )
@@ -108,6 +109,7 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
             module_priority_dict=module_priority_dict,
             supported_ops_registry=EagerQuantizerSupportedOpsRegistry,
             optimization_type_name="quantize",
+            decomposed_funcs=DECOMPOSED_FUNCS,
         )
 
     @classmethod
@@ -175,13 +177,19 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
                 stacklevel=2,
             )
 
-    def prepare(self, example_inputs: tuple[torch.Tensor]) -> nn.Module:
+    def prepare(
+        self, example_inputs: tuple[torch.Tensor], _pattern_aware: bool = False
+    ) -> nn.Module:
         """Prepare model for quantization by inserting fake quantizers.
 
         Args:
             example_inputs: Sample inputs used to trace the model and configure
                 quantizers. When activation quantization is in use, these should
                 be representative of the data the model would typically see.
+            _pattern_aware: Experimental. Place activation quantizers where graph mode
+                would, planned on a ``torch.export`` of the model; falls back to per-op
+                placement with a warning when the model cannot be exported or the plan
+                cannot be mapped onto the eager trace.
 
         Returns:
             Model with fake quantizers inserted
@@ -201,7 +209,12 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
             move_model_to_eval(self._model),
             torch.no_grad(),
         ):
-            self._model = self._handler.prepare(self._model, example_inputs=example_inputs)
+            activation_post_pass = GraphPlannedPlacement(self._config) if _pattern_aware else None
+            self._model = self._handler.prepare(
+                self._model,
+                example_inputs=example_inputs,
+                activation_post_pass=activation_post_pass,
+            )
 
             self._postprocess_prepared_model(self._model)
 
@@ -378,7 +391,7 @@ class EagerQuantizer(_BaseQuantizer, _EagerCompressionComponentBuilderMixin):
         """Remove FakeQuantize modules that were disabled during the forward pass."""
         disabled_fq = {
             name: m
-            for name, m in self._model.named_modules(remove_duplicate=True)
+            for name, m in self._model.named_modules(remove_duplicate=False)
             if isinstance(m, FakeQuantizeImplBase) and m.is_disabled()
         }
         if not disabled_fq:
