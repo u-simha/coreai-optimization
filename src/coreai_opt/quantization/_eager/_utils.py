@@ -11,8 +11,8 @@ from coreai_opt._utils.insertion.torch_function.registered_optimizers_tracker im
     RegisteredOptimizersTracker,
 )
 from coreai_opt._utils.torch_utils import (
-    get_parent_module_and_attr_name as _get_parent_module_and_attr_name,
-    remove_compression_parametrizations as _remove_compression_parametrizations,
+    get_parent_module_and_attr_name,
+    remove_compression_parametrizations,
 )
 from coreai_opt.config.spec import CompressionTargetTensor
 from coreai_opt.quantization.spec.fake_quantize import FakeQuantizeImplBase
@@ -71,18 +71,22 @@ def remove_fake_quant_modules(
         int: Number of modules removed.
 
     """
-    num_removed = _remove_compression_parametrizations(model, modules_to_remove)
+    num_removed = remove_compression_parametrizations(model, modules_to_remove)
 
     # Remove activation FQ standalone modules
     ids_to_remove = {id(m) for m in modules_to_remove}
-    for name, module in list(model.named_modules(remove_duplicate=True)):
+    removed_ids: set[int] = set()
+    for name, module in list(model.named_modules(remove_duplicate=False)):
         if (
             isinstance(module, FakeQuantizeImplBase)
             and module.quantization_target == CompressionTargetTensor.ACTIVATION
             and id(module) in ids_to_remove
         ):
-            parent_module, attr_name = _get_parent_module_and_attr_name(model, name)
-            delattr(parent_module, attr_name)
-            num_removed += 1
+            # A shared quantizer is registered under several names, possibly reached twice.
+            parent_module, attr_name = get_parent_module_and_attr_name(model, name)
+            if attr_name in parent_module._modules:
+                delattr(parent_module, attr_name)
+            removed_ids.add(id(module))
+    num_removed += len(removed_ids)
 
     return num_removed

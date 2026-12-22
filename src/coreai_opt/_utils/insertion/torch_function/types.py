@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 
 import torch
 
-from coreai_opt._utils.spec_utils import PartialConstructor as _PartialConstructor
+from coreai_opt._utils.config_utils import spec_dict_is_active
+from coreai_opt._utils.spec_utils import PartialConstructor
 from coreai_opt.config.spec import CompressionSimulatorBase
 
 
@@ -27,15 +28,15 @@ class OpCompressionComponents:
     - None if no compression is applied to that component
     """
 
-    op_input_components: Mapping[
-        int | str, _PartialConstructor[CompressionSimulatorBase] | None
-    ] = field(default_factory=dict)
+    op_input_components: Mapping[int | str, PartialConstructor[CompressionSimulatorBase] | None] = (
+        field(default_factory=dict)
+    )
 
     op_output_components: Mapping[
-        int | str, _PartialConstructor[CompressionSimulatorBase] | None
+        int | str, PartialConstructor[CompressionSimulatorBase] | None
     ] = field(default_factory=dict)
 
-    op_state_components: Mapping[str, _PartialConstructor[CompressionSimulatorBase] | None] = field(
+    op_state_components: Mapping[str, PartialConstructor[CompressionSimulatorBase] | None] = field(
         default_factory=dict
     )
 
@@ -52,12 +53,15 @@ class OpCompressionComponents:
 
     def has_activation_component(self) -> bool:
         """
-        Check if any activation compression components are set.
+        Check whether any activation tensor has an active component.
 
         Returns:
-            True if any activation is set, False if all activations are unset.
+            True if any activation has an active component, False if all activation
+            entries are unset or disabled.
         """
-        return bool(self.op_input_components or self.op_output_components)
+        return spec_dict_is_active(self.op_input_components) or spec_dict_is_active(
+            self.op_output_components
+        )
 
 
 @dataclass(frozen=True)
@@ -74,15 +78,15 @@ class ModuleCompressionComponents:
     or name to an OpCompressionComponents class.
     """
 
-    weight: Mapping[str, _PartialConstructor[CompressionSimulatorBase] | None] = field(
+    weight: Mapping[str, PartialConstructor[CompressionSimulatorBase] | None] = field(
         default_factory=dict
     )
 
-    input_activation: Mapping[int | str, _PartialConstructor[CompressionSimulatorBase] | None] = (
+    input_activation: Mapping[int | str, PartialConstructor[CompressionSimulatorBase] | None] = (
         field(default_factory=dict)
     )
 
-    output_activation: Mapping[int | str, _PartialConstructor[CompressionSimulatorBase] | None] = (
+    output_activation: Mapping[int | str, PartialConstructor[CompressionSimulatorBase] | None] = (
         field(default_factory=dict)
     )
 
@@ -91,14 +95,14 @@ class ModuleCompressionComponents:
     op_name_components: Mapping[str, OpCompressionComponents] = field(default_factory=dict)
 
     module_input_components: Mapping[
-        int | str, _PartialConstructor[CompressionSimulatorBase] | None
+        int | str, PartialConstructor[CompressionSimulatorBase] | None
     ] = field(default_factory=dict)
 
     module_output_components: Mapping[
-        int | str, _PartialConstructor[CompressionSimulatorBase] | None
+        int | str, PartialConstructor[CompressionSimulatorBase] | None
     ] = field(default_factory=dict)
 
-    module_state_components: Mapping[str, _PartialConstructor[CompressionSimulatorBase] | None] = (
+    module_state_components: Mapping[str, PartialConstructor[CompressionSimulatorBase] | None] = (
         field(default_factory=dict)
     )
 
@@ -127,16 +131,17 @@ class ModuleCompressionComponents:
 
     def has_activation_component(self) -> bool:
         """
-        Check if any activation compression components are set.
+        Check whether any activation tensor has an active component.
 
         Returns:
-            True if any activations or op activation components are set, False otherwise.
+            True if any activation or op activation component is active, False if all
+            activation entries are unset or disabled.
         """
-        return bool(
-            self.input_activation
-            or self.output_activation
-            or self.module_input_components
-            or self.module_output_components
+        return (
+            spec_dict_is_active(self.input_activation)
+            or spec_dict_is_active(self.output_activation)
+            or spec_dict_is_active(self.module_input_components)
+            or spec_dict_is_active(self.module_output_components)
             or any(
                 op_comp.has_activation_component() for op_comp in self.op_type_components.values()
             )
@@ -166,20 +171,21 @@ class PendingOptimizerRegistration:
 
     During preregistration, we know the optimizer name and possibly optimizer from op level specs,
     but the final optimizer might be overridden based on module-level input/output
-    specs.
+    specs, which ``is_module_level`` marks.
     """
 
     module: torch.nn.Module
     tensor_counter: int
     optimizer_name: str
     optimizer: CompressionSimulatorBase | None = None
+    is_module_level: bool = False
 
     def with_optimizer(
-        self, optimizer: CompressionSimulatorBase | None
+        self, optimizer: CompressionSimulatorBase | None, is_module_level: bool = False
     ) -> PendingOptimizerRegistration:
         """Create a new registration with an optimizer assigned."""
         return PendingOptimizerRegistration(
-            self.module, self.tensor_counter, self.optimizer_name, optimizer
+            self.module, self.tensor_counter, self.optimizer_name, optimizer, is_module_level
         )
 
 
@@ -189,12 +195,14 @@ class FunctionPreregistrationRecord:
     Record of pending optimizer registrations for one function call.
 
     This represents what we know during the initial forward pass, before
-    module boundaries are fully analyzed.
+    module boundaries are fully analyzed. ``node_index`` links the record to the call's node in
+    the recorded op graph, if one is recorded.
     """
 
     function: Callable
     pending_inputs: list[PendingOptimizerRegistration]
     pending_outputs: list[PendingOptimizerRegistration]
+    node_index: int | None = None
 
 
 @dataclass(frozen=True)
